@@ -9,8 +9,9 @@ the *same names* — so they cannot simply be unzipped into one directory.
 
 Workflow
 --------
-1. Drop the freshly downloaded ``data-*.zip`` files (and the
-   ``manifest-*.json``) into the ``Claude/`` directory.
+1. Drop the freshly downloaded zip files (older exports: ``data-*.zip``;
+   newer: ``conversations-*.zip``, ``memories-*.zip`` …) and the
+   ``manifest-*.json`` into the ``Claude/`` directory.
 2. Run this script.  It will:
      a. Determine the download's date (from the manifest, else file mtimes).
      b. Move the zips + manifest into a dated subdirectory
@@ -138,23 +139,36 @@ def write_conversations(conversations: list, output_file):
 # --------------------------------------------------------------------------
 # Download ingestion / extraction
 # --------------------------------------------------------------------------
+FILENAME_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})-\d{2}-\d{2}-\d{2}")
+
+
 def manifest_date(claude_dir: str):
-    """Return the download date (YYYY-MM-DD) from the newest manifest, or None."""
-    manifests = sorted(
+    """
+    Return the download date (YYYY-MM-DD) from the newest manifest, or None.
+    Tries the manifest's ``created_at`` field, then a ``YYYY-MM-DD-HH-MM-SS``
+    stamp embedded in the manifest filename (newer exports name it e.g.
+    ``manifest-<uuid>-<n>-<hash>-2026-11-28-14-13-03.json``).
+    """
+    manifests = [
         f for f in os.listdir(claude_dir)
         if f.startswith("manifest-") and f.endswith(".json")
-    )
+    ]
     if not manifests:
         return None
-    path = os.path.join(claude_dir, manifests[-1])
+    manifests.sort(key=lambda f: os.path.getmtime(os.path.join(claude_dir, f)))
+    name = manifests[-1]
+    path = os.path.join(claude_dir, name)
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        created = data.get("created_at", "")
-        dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-        return dt.strftime("%Y-%m-%d")
-    except (ValueError, OSError):
-        return None
+        created = data.get("created_at", "") if isinstance(data, dict) else ""
+        if created:
+            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            return dt.strftime("%Y-%m-%d")
+    except (ValueError, OSError, AttributeError):
+        pass
+    m = FILENAME_DATE_RE.search(name)
+    return m.group(1) if m else None
 
 
 def download_date(claude_dir: str, zips: list) -> str:
@@ -178,12 +192,17 @@ def unique_dir(base: str) -> str:
 
 def ingest_new_download(claude_dir: str):
     """
-    If loose data-*.zip files are present in claude_dir, move them (plus the
+    If loose *.zip files are present in claude_dir, move them (plus the
     manifest) into a dated subdirectory and extract each into its own subtree.
     Returns the path of the created dated directory, or None if nothing to do.
+
+    Older exports were named ``data-*-batch-NNNN.zip``; newer ones are split by
+    kind (``conversations-000.zip``, ``memories-000.zip``, ``projects-000.zip``
+    …).  Any zip is accepted so future renames don't silently get ignored.
     """
     zips = sorted(f for f in os.listdir(claude_dir)
-                  if f.startswith("data-") and f.endswith(".zip"))
+                  if f.lower().endswith(".zip")
+                  and os.path.isfile(os.path.join(claude_dir, f)))
     if not zips:
         return None
 
@@ -223,9 +242,33 @@ def list_download_dirs(claude_dir: str) -> list:
     return sorted(dirs, key=os.path.basename)
 
 
+CONV_FILE_RE = re.compile(r"^conversations.*\.jsonl?$", re.IGNORECASE)
+
+
+def read_conversation_file(path: str) -> list:
+    """
+    Read one conversations file.  Accepts a JSON list of conversations, a JSON
+    object wrapping such a list under ``conversations``, a single conversation
+    object, or JSON Lines (one conversation per line).
+    """
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(data, dict):
+        if isinstance(data.get("conversations"), list):
+            data = data["conversations"]
+        else:
+            data = [data]
+    return [c for c in data if isinstance(c, dict)]
+
+
 def load_download(dated_dir: str) -> dict:
     """
-    Merge every batch's conversations.json under dated_dir into a dict
+    Merge every conversations file (``conversations.json`` in older exports,
+    or any ``conversations*.json``/``.jsonl``) under dated_dir into a dict
     keyed by conversation uuid.  On a uuid collision keep the variant with
     more messages.
     """
@@ -235,20 +278,24 @@ def load_download(dated_dir: str) -> dict:
         return merged
 
     for root, _dirs, files in os.walk(extracted_dir):
-        if "conversations.json" not in files:
-            continue
-        path = os.path.join(root, "conversations.json")
-        with open(path, encoding="utf-8") as f:
-            convs = json.load(f)
-        for conv in convs:
-            uuid = conv.get("uuid")
-            if not uuid:
+        for name in sorted(files):
+            if not CONV_FILE_RE.match(name):
                 continue
-            existing = merged.get(uuid)
-            if existing is None or \
-                    len(conv.get("chat_messages", [])) > len(existing.get("chat_messages", [])):
-                merged[uuid] = conv
+            convs = read_conversation_file(os.path.join(root, name))
+            merge_conversations(merged, convs)
     return merged
+
+
+def merge_conversations(merged: dict, convs: list):
+    """Merge convs into merged by uuid, keeping the variant with more messages."""
+    for conv in convs:
+        uuid = conv.get("uuid")
+        if not uuid:
+            continue
+        existing = merged.get(uuid)
+        if existing is None or \
+                len(conv.get("chat_messages", [])) > len(existing.get("chat_messages", [])):
+            merged[uuid] = conv
 
 
 def check_superset(current: dict, previous: dict) -> list:
@@ -312,7 +359,7 @@ def main():
     downloads = list_download_dirs(args.claude_dir)
     if not downloads:
         print(f"Error: no download subdirectories found under {args.claude_dir}.\n"
-              f"       Place the downloaded data-*.zip files in {args.claude_dir} and re-run.",
+              f"       Place the downloaded export zip files in {args.claude_dir} and re-run.",
               file=sys.stderr)
         return 1
 

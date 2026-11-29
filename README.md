@@ -59,7 +59,7 @@ folder holding the provider directories).
 
 | Provider | What you download | Where to put it |
 | --- | --- | --- |
-| **Claude** | One or more `data-*.zip` batch files plus `manifest-*.json` | `Claude/` |
+| **Claude** | Several zip files (`conversations-*.zip`, `memories-*.zip`, …; older exports: `data-*.zip`) plus `manifest-*.json` | `Claude/` |
 | **ChatGPT** | A single export `.zip` (name embeds the export date) | `ChatGPT/` |
 | **Grok** | A single `<uuid>.zip` | `Grok/` |
 | **Qwen** | A single `chat-export-<epoch-ms>.json` | `Qwen/` |
@@ -122,7 +122,7 @@ All converters accept the same flags:
 ## Repository layout
 
 ```
-convert_claude_history.py    Claude  (Claude/data-*.zip)              -> conversations/Claude.txt
+convert_claude_history.py    Claude  (Claude/*.zip)                   -> conversations/Claude.txt
 convert_chatgpt_history.py   ChatGPT (ChatGPT/*.zip)                  -> conversations/ChatGPT.txt
 convert_grok_history.py      Grok    (Grok/<uuid>.zip)               -> conversations/Grok.txt
 convert_qwen_history.py      Qwen    (Qwen/chat-export-*.json)        -> conversations/Qwen.txt
